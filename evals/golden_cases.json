@@ -1,0 +1,20 @@
+[
+  {
+    "case_id": "eval_001",
+    "query": "Python FastAPI RAG Qdrant engineer",
+    "expected_doc_id": "doc_rag_01",
+    "retrieved_ids": ["doc_rag_01", "doc_rpa_02", "doc_cv_03"]
+  },
+  {
+    "case_id": "eval_002",
+    "query": "YOLO Tesseract OCR blueprint parsing",
+    "expected_doc_id": "doc_cv_03",
+    "retrieved_ids": ["doc_rpa_02", "doc_cv_03", "doc_rag_01"]
+  },
+  {
+    "case_id": "eval_003",
+    "query": "Unrelated medical surgery protocol (negative test)",
+    "expected_doc_id": "NONE",
+    "retrieved_ids": ["NONE"]
+  }
+]

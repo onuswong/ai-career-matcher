@@ -1,0 +1,175 @@
+{
+  "name": "Career_Matcher_Daily_8AM_Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * *"
+            }
+          ]
+        }
+      },
+      "id": "schedule-8am",
+      "name": "Daily 8AM Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "returnAll": false,
+        "limit": 20,
+        "simple": false,
+        "filters": {
+          "q": "label:JobAlerts newer_than:2d"
+        },
+        "options": {}
+      },
+      "id": "gmail-fetch",
+      "name": "Fetch Recent Job Alerts",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "const MAX_PER_EMAIL = 3;\nconst MAX_TOTAL_JOBS = 10;\nconst results = [];\nconst seenInRun = new Set();\n\nfunction decodeHtml(str) {\n  return String(str || '').replace(/&amp;/gi, '&').replace(/&#x3D;/gi, '=').replace(/&#61;/gi, '=');\n}\n\nfor (const item of $input.all()) {\n  if (results.length >= MAX_TOTAL_JOBS) break;\n  const j = item.json;\n  const subject = j.subject || j.Subject || j.headers?.subject || 'Untitled Job Alert';\n  const rawText = j.text || j.textPlain || j.snippet || '';\n  const rawHtml = decodeHtml(j.html || j.textHtml || '');\n  const combined = `${rawHtml}\\n${rawText}`;\n  const cleanText = rawText.replace(/\\s+/g, ' ').trim().slice(0, 3000);\n  const extracted = new Set();\n\n  for (const m of combined.matchAll(/jobsdb\\.com\\/(?:[a-z]{2}\\/(?:[a-z]{2}\\/)?)?job\\/(?:[^/\\s\"'<>?&]*-)?(\\d{6,12})/gi)) {\n    extracted.add(`https://hk.jobsdb.com/job/${m[1]}`);\n  }\n  for (const m of combined.matchAll(/linkedin\\.com\\/(?:comm\\/)?jobs\\/view\\/(\\d{7,14})/gi)) {\n    extracted.add(`https://www.linkedin.com/jobs/view/${m[1]}`);\n  }\n\n  const urls = [...extracted];\n  const targets = urls.length ? urls.slice(0, MAX_PER_EMAIL) : [`gmail://${j.id}`];\n  for (const url of targets) {\n    if (results.length >= MAX_TOTAL_JOBS || seenInRun.has(url)) continue;\n    seenInRun.add(url);\n    results.push({\n      json: {\n        job_title: subject,\n        company: 'From Alert Email',\n        job_url: url,\n        jd_text: cleanText,\n        skip_if_seen: true\n      }\n    });\n  }\n}\nreturn results;"
+      },
+      "id": "parse-alert",
+      "name": "Extract Job Payloads",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 0]
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "id": "batch-1",
+      "name": "Loop 1-by-1 (Protect 8GB VRAM)",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [660, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://api:18080/jobs/ingest",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_title: $json.job_title, company: $json.company, job_url: $json.job_url, jd_text: $json.jd_text, skip_if_seen: true }) }}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "id": "call-fastapi",
+      "name": "Score via FastAPI 18080",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [880, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-status",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "ingested",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "cond-score",
+              "leftValue": "={{ Number($json.match_score || 0) }}",
+              "rightValue": 70,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "filter-high-match",
+      "name": "Match >= 70 & New?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1100, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst fmtList = (arr, emptyMsg) => (!Array.isArray(arr) || arr.length === 0) ? `• ${emptyMsg}` : arr.map(x => `• ${esc(x)}`).join('\\n');\n\nconst d = $input.first().json;\nconst rawUrl = d.job_url || '';\nconst link = rawUrl.startsWith('gmail://') ? `https://mail.google.com/mail/u/0/#all/${rawUrl.replace('gmail://', '')}` : rawUrl;\n\nconst msg = [\n  `🎯 <b>High Match Job (${esc(d.match_score)}/100)</b>`,\n  ``,\n  `<b>Role:</b> ${esc(d.job_title || 'N/A')}`,\n  `<b>Company:</b> ${esc(d.company || 'N/A')}`,\n  `<b>Link:</b> ${esc(link)}`,\n  ``,\n  `⚠️ <b>Missing Skills:</b>`,\n  fmtList(d.missing_skills, 'None detected'),\n  ``,\n  `🚩 <b>Workload Red Flags:</b>`,\n  fmtList(d.workload_red_flags, 'No major red flags in JD'),\n  ``,\n  `❓ <b>Interview Probing Questions:</b>`,\n  fmtList(d.interview_probing_questions, 'N/A'),\n  ``,\n  `📝 <b>Quick Intro Draft:</b>`,\n  esc(d.application_intro || 'Open /submit with full JD to generate')\n].join('\\n');\n\nreturn [{ json: { telegram_html: msg.slice(0, 4000) } }];"
+      },
+      "id": "format-telegram",
+      "name": "Format Telegram HTML",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1320, -100]
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $json.telegram_html }}",
+        "additionalFields": {
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true,
+          "appendAttribution": false
+        }
+      },
+      "id": "telegram-push",
+      "name": "Push Alert to Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1540, -100]
+    }
+  ],
+  "connections": {
+    "Daily 8AM Trigger": {
+      "main": [[{ "node": "Fetch Recent Job Alerts", "type": "main", "index": 0 }]]
+    },
+    "Fetch Recent Job Alerts": {
+      "main": [[{ "node": "Extract Job Payloads", "type": "main", "index": 0 }]]
+    },
+    "Extract Job Payloads": {
+      "main": [[{ "node": "Loop 1-by-1 (Protect 8GB VRAM)", "type": "main", "index": 0 }]]
+    },
+    "Loop 1-by-1 (Protect 8GB VRAM)": {
+      "main": [
+        [],
+        [{ "node": "Score via FastAPI 18080", "type": "main", "index": 0 }]
+      ]
+    },
+    "Score via FastAPI 18080": {
+      "main": [[{ "node": "Match >= 70 & New?", "type": "main", "index": 0 }]]
+    },
+    "Match >= 70 & New?": {
+      "main": [
+        [{ "node": "Format Telegram HTML", "type": "main", "index": 0 }],
+        [{ "node": "Loop 1-by-1 (Protect 8GB VRAM)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Format Telegram HTML": {
+      "main": [[{ "node": "Push Alert to Telegram", "type": "main", "index": 0 }]]
+    },
+    "Push Alert to Telegram": {
+      "main": [[{ "node": "Loop 1-by-1 (Protect 8GB VRAM)", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "timezone": "Asia/Hong_Kong"
+  }
+}
